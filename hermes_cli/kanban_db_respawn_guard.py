@@ -33,6 +33,12 @@ _RESPAWN_BLOCKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Consecutive rate-limited runs double the wait: a flat cooldown burns one
+# worker run per window through a multi-hour quota outage (#169749). The cap
+# keeps a card retrying at least hourly once quota returns.
+_RATE_LIMIT_BACKOFF_CAP_SECONDS = 3600
+_RATE_LIMIT_STREAK_LIMIT = 16
+
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 
@@ -45,6 +51,21 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
 )
 
 
+def _rate_limit_streak(conn: sqlite3.Connection, task_id: str) -> int:
+    """Trailing consecutive ``rate_limited`` runs, newest first."""
+    streak = 0
+    for row in conn.execute(
+        "SELECT outcome FROM task_runs "
+        "WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY ended_at DESC, id DESC LIMIT ?",
+        (task_id, _RATE_LIMIT_STREAK_LIMIT),
+    ):
+        if row["outcome"] != "rate_limited":
+            break
+        streak += 1
+    return streak
+
+
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
 ) -> Optional[str]:
@@ -53,7 +74,8 @@ def check_respawn_guard(
     Called per ready/review row before any claim attempt. Priority order:
     ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
     refused — no restart-safe scope — within the cooldown; never counted),
-    ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
+    ``"rate_limit_cooldown"`` / ``"rate_limit_backoff"`` (latest run
+    ``rate_limited`` within the cooldown, doubled per consecutive hit and capped;
     checked BEFORE ``blocker_auth`` because the run's own recorded error is
     quota-flavored and would otherwise park the task forever — that path never
     increments ``consecutive_failures``), ``"blocker_auth"`` (the evidence
@@ -101,11 +123,15 @@ def check_respawn_guard(
             # the stamped rate-limit text doesn't re-trap the task.
             return None
         ended_at = _kb._to_epoch(latest_run["ended_at"])
-        if ended_at is not None and (now - ended_at) < rl_cooldown:
-            return "rate_limit_cooldown"
+        if ended_at is None:
+            return None
+        streak = _rate_limit_streak(conn, task_id)
+        cooldown = min(rl_cooldown * 2 ** (streak - 1), _RATE_LIMIT_BACKOFF_CAP_SECONDS)
+        if (now - ended_at) < cooldown:
+            return "rate_limit_backoff" if streak > 1 else "rate_limit_cooldown"
         # Cooldown elapsed — return early so blocker_auth doesn't catch the
-        # stamped rate-limit text; this path intentionally retries forever
-        # (spaced by the cooldown) until quota returns or a real run supersedes it.
+        # stamped rate-limit text; this path retries until quota returns or a
+        # real run supersedes it, spacing later hits by the doubled cooldown.
         return None
 
     # 2. Quota / auth blocker: retrying immediately will not help.  The text

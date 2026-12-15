@@ -8,6 +8,7 @@ Sibling of :mod:`hermes_cli.plugins_cmd` (the facade is imported late, never at 
 from __future__ import annotations
 
 import logging
+import shlex
 import threading
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -263,5 +264,6 @@ def report_catalog_updates_after_hermes_update(home: Path, sibling_homes: list[t
             continue
         _clear_check_marker(profile_home)
         print(f"  → {len(behind)} plugin update(s) from the new catalog in {label}: {', '.join(behind)}")
+        profile_selector = "" if profile_home == home else f"-p {shlex.quote(label)} "
         print("    the gateway applies them on its next plugin check unless auto-update is off; "
-              "now: hermes plugins update")
+              f"now: hermes {profile_selector}plugins update")

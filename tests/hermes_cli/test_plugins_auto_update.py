@@ -114,6 +114,29 @@ def test_hermes_update_names_catalog_pins_it_moved_and_rearms_the_check(home, mo
     assert not marker.exists()
 
 
+def test_hermes_update_profile_hint_targets_the_sibling_profile(home, monkeypatch, capsys):
+    from hermes_cli import plugin_catalog
+    from hermes_cli.plugins_auto_update import report_catalog_updates_after_hermes_update
+
+    new_pin = "c" * 40
+    entry = plugin_catalog.PluginCatalogEntry(name="cat-plug", repo="https://example.invalid/r", sha=new_pin,
+                                              description="d", maintainer="m")
+    monkeypatch.setattr(plugin_catalog, "load_catalog", lambda catalog_dir=None: [entry])
+    sibling_home = home.parent / "profile2"
+    for profile_home in (home, sibling_home):
+        plugins = profile_home / "plugins"
+        plugins.mkdir(parents=True, exist_ok=True)
+        (plugins / ".install-metadata.json").write_text(json.dumps({
+            "cat-plug": {"catalog": {"name": "cat-plug", "sha": "a" * 40, "pin": "a" * 40}}
+        }), encoding="utf-8")
+
+    report_catalog_updates_after_hermes_update(home, [("profile2", sibling_home)])
+
+    output = capsys.readouterr().out
+    assert "now: hermes plugins update" in output
+    assert "now: hermes -p profile2 plugins update" in output
+
+
 def _held_install_metadata(home):
     """`hermes plugins install cat-plug --ref <older sha>`: pinned, off the catalog pin (empty `pin`), next
     to a catalog install that is simply behind its pin."""
